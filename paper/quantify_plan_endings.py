@@ -11,6 +11,13 @@ run), the planned lookahead and how long the plan was executed.
 
 Outputs in --out-dir:
   plan_events.csv            one row per plan
+  run_summary.csv            one row per simulated run: duration, number of
+                             plans, and how far the cursor strayed from the
+                             corridor (share of samples farther than W/2 from
+                             the centerline, largest excess in mm). At the
+                             outer side of a corner a point can be farther
+                             than W/2 from the centerline and still inside,
+                             so read corner corridors with that in mind.
   plan_endings_by_width.csv  per participant x width: share of plans ended by
                              each trigger, median executed time, median lead
   plan_endings_stats.txt     across-participant mean +- SD by width (printed)
@@ -36,6 +43,18 @@ import quantify_gaze_cycles as q                    # noqa: E402
 ENDINGS = ["arrival+latency", "deviation", "exhausted"]
 
 
+def _dist_to_polyline(pts, line):
+    """Distance of each point (n x 2) to the polyline (m x 2)."""
+    a, b = line[:-1], line[1:]
+    ab = b - a
+    den = np.maximum((ab ** 2).sum(axis=1), 1e-18)
+    out = np.empty(len(pts))
+    for i, p in enumerate(pts):
+        t = np.clip(((p - a) * ab).sum(axis=1) / den, 0.0, 1.0)
+        out[i] = np.sqrt((((a + t[:, None] * ab) - p) ** 2).sum(axis=1).min())
+    return out
+
+
 def _simulate(sim, task_config):
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
         json.dump(task_config, tf)
@@ -45,14 +64,15 @@ def _simulate(sim, task_config):
         max_steps=task_config.get("max_steps", q.mg.MAX_STEPS),
         return_reference_path=True)
     events = sorted(sim.last_diagnostics["replan_events"], key=lambda e: e["step"])
-    return events, len(traj), float(ref_path.total_length)
+    pts = np.array([[x * q.mg.SCALE, y * q.mg.SCALE] for x, y, _ in traj], dtype=float).reshape(-1, 2)
+    return events, pts, float(ref_path.total_length)
 
 
 def _letter(args):
     """Plan rows of one participant's persona: same trial order, seeding and
     simulator state as quantify_gaze_cycles._model_letter."""
     L, seed, n_runs, config_dir, config_file, only = args
-    rows = []
+    rows, runs = [], []
     hum = pd.read_csv(q.DATA_DIR / f"{L}_steering_lead.csv")
     trials = (hum.groupby("trial_id").first().reset_index()
                  [["trial_id", "type_label", "width_mm"]])
@@ -68,12 +88,24 @@ def _letter(args):
         built = q.mg.build_task(tid, "steering", t2c[tid], rounds_by_tid.get(tid, []))
         if built is None:
             continue
-        tc, _cl = built
+        tc, cl = built
+        cl = np.asarray(cl, dtype=float).reshape(-1, 2)
         n0 = len(rows)
         for run in range(n_runs):
             np.random.seed((seed * 1000003 + int(L[1:]) * 10007
                             + tid * 101 + run) % (2 ** 32))
-            events, n_traj, total = _simulate(sim, tc)
+            events, pts, total = _simulate(sim, tc)
+            n_traj = len(pts)
+            if n_traj:
+                dist = _dist_to_polyline(pts, cl)
+                half = 0.5 * w / 1000.0
+                runs.append(dict(
+                    participant=L, type_label=lab, trial_id=tid, width_mm=w, round=run + 1,
+                    duration_s=n_traj * q.mg.DT, n_plans=len(events),
+                    n_deviation=sum(e["trigger"] == "deviation" for e in events),
+                    frac_outside=float((dist > half).mean()),
+                    max_excess_mm=float(max(dist.max() - half, 0.0) * 1000),
+                    max_dist_over_halfwidth=float(dist.max() / half)))
             for k, e in enumerate(events):
                 nxt = events[k + 1] if k + 1 < len(events) else None
                 anchor = min(float(e["anchor"]), total)
@@ -89,7 +121,7 @@ def _letter(args):
                               if nxt and lead > 1e-9 else np.nan),
                     at_path_end=bool(float(e["anchor"]) >= total - 1e-9)))
         print(f"  [{L}] t{tid} {lab} W{w:g}: {len(rows) - n0} plans", flush=True)
-    return rows
+    return rows, runs
 
 
 def stage_model(out, letters, seed, n_runs, workers, config_dir, config_file, only):
@@ -100,8 +132,10 @@ def stage_model(out, letters, seed, n_runs, workers, config_dir, config_file, on
             parts = pool.map(_letter, jobs, chunksize=1)
     else:
         parts = [_letter(j) for j in jobs]
-    d = pd.DataFrame([r for part in parts for r in part])
+    d = pd.DataFrame([r for part in parts for r in part[0]])
     d.to_csv(out / "plan_events.csv", index=False, float_format="%.6f")
+    pd.DataFrame([r for part in parts for r in part[1]]).to_csv(
+        out / "run_summary.csv", index=False, float_format="%.6f")
     print(f"model: {len(d)} plans in {d.groupby(['participant', 'trial_id', 'round']).ngroups} runs")
 
 
@@ -133,6 +167,26 @@ def stage_stats(out):
               f"({m.loc[w, 'n_plans']:.0f} plans per participant)")
     print("\n== deviation-ended plans (%) per participant ==")
     print(per.pivot(index="participant", columns="width_mm", values="pct_deviation").round(1).to_string())
+    if (out / "run_summary.csv").exists():
+        rs = pd.read_csv(out / "run_summary.csv")
+        rs["any_outside"] = rs["frac_outside"] > 0
+        pr = rs.groupby(["participant", "width_mm"]).agg(
+            pct_runs_outside=("any_outside", lambda x: x.mean() * 100),
+            pct_time_outside=("frac_outside", lambda x: x.mean() * 100),
+            max_excess_mm=("max_excess_mm", "mean"), duration_s=("duration_s", "mean")).reset_index()
+        pr.to_csv(out / "corridor_excursions_by_width.csv", index=False, float_format="%.4f")
+        print("\n== leaving the corridor (cursor farther than W/2 from the centerline), by width "
+              "(mean +- SD over participants) ==")
+        m2 = pr.groupby("width_mm")[["pct_runs_outside", "pct_time_outside", "max_excess_mm", "duration_s"]]
+        mm, ss = m2.mean(), m2.std(ddof=0)
+        for w in mm.index:
+            print(f"  W={w:g} mm: runs with any excursion {mm.loc[w, 'pct_runs_outside']:.1f} +- "
+                  f"{ss.loc[w, 'pct_runs_outside']:.1f}%; time outside {mm.loc[w, 'pct_time_outside']:.2f} +- "
+                  f"{ss.loc[w, 'pct_time_outside']:.2f}%; largest excess {mm.loc[w, 'max_excess_mm']:.2f} +- "
+                  f"{ss.loc[w, 'max_excess_mm']:.2f} mm; run duration {mm.loc[w, 'duration_s']:.2f} s")
+        nc = rs[rs["type_label"] != "corner"]
+        print("  without corner corridors, time outside by width (%): "
+              + ", ".join(f"{w:g}: {v * 100:.2f}" for w, v in nc.groupby("width_mm")["frac_outside"].mean().items()))
     runs = d.groupby(["participant", "trial_id", "round"]).ngroups
     print(f"\n(plans {len(d)}; runs {runs}; last-of-run or path-end plans left out: "
           f"{int(((d['ended_by'] == 'end') | d['at_path_end']).sum())})")

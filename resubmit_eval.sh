@@ -87,14 +87,14 @@ AGG_JOB=$(sbatch --parsable --job-name "agg-$(basename "$RUN_DIR")" --dependency
     --output "$RUN_DIR/logs/agg2_%j.out" --error "$RUN_DIR/logs/agg2_%j.err" \
     --export="$EXPORTS" "$CODE/cluster/aggregate_job.sh")
 AGG_JOB="${AGG_JOB%%;*}"
-python3 - "$RUN_DIR" "$SHA" "$EVAL_JOB" "$AGG_JOB" <<'EOF'
+python3 - "$RUN_DIR" "$SHA" "$EVAL_JOB" "$AGG_JOB" "${WALL:-default}" "${GAZE_LEAD:-default}" <<'EOF'
 import json, sys, datetime
-d, sha, ev, ag = sys.argv[1:]
+d, sha, ev, ag, wall, gaze_lead = sys.argv[1:]
 p = d + "/RUN_INFO.json"; j = json.load(open(p))
 j.setdefault("eval_resubmits", []).append({
     "when": datetime.datetime.now().isoformat(timespec="seconds"), "eval_code_commit": sha,
     "refreshed": ["cluster", "eval/eval-main", "eval/utils", "eval/eval-gaze-lead", "eval/eval-gaze-cursor", "eval/collect_runs.py", "human_data link"],
-    "wall": "${WALL:-default}", "gaze_lead": $GAZE_LEAD,
+    "wall": wall, "gaze_lead": gaze_lead,
     "jobs": {"eval": ev, "aggregate": ag}})
 j.pop("superseded_by", None)
 json.dump(j, open(p, "w"), indent=2)
